@@ -29,7 +29,7 @@ Run as `npm run <script> -w api` from the root or through turbo: `npm run <task>
 
 - `PrismaModule` (`src/prisma`, global): `PrismaService`, the database client. There is no need to import it into other modules.
 - `AuthModule` (`src/auth`): the `/auth/*` endpoints, passwords and JWT, `JwtAuthGuard` and `@CurrentUser()`; see "Auth". Its `JwtModule` is registered as global, so `JwtAuthGuard` works in any module without importing `AuthModule`. Depends on `UsersModule`.
-- `UsersModule` (`src/users`): creating and finding users, messages for other modules only; see "Users". Does not depend on other feature modules.
+- `UsersModule` (`src/users`): creating and finding users, the profile endpoint `GET /users/me`; see "Users". Takes `JwtAuthGuard` and `@CurrentUser()` from `auth` (a file import, not a module import) and does not depend on other feature modules.
 - `MeetingsModule` (`src/meetings`): the current user's meetings, `/meetings`; see "Meetings". Takes `JwtAuthGuard` and `@CurrentUser()` from `auth` (a file import, not a module import).
 - `FilesModule` (`src/files`): the files of a meeting, `/meetings/:id/files`; see "Files". Checks access to the meeting through the bus of `meetings` and imports `MeetingsModule`; takes `JwtAuthGuard` and `@CurrentUser()` from `auth` the same way as `meetings`.
 
@@ -58,7 +58,9 @@ An invalid body gives 400, and `message` in the response is an array of class-va
 
 ## Users
 
-The `src/users` module stores users and knows nothing about auth: it has no controller, only two messages for other modules. `CreateUserCommand(email, passwordHash)` creates a user and returns `UserView`, and throws `ConflictException` (409) when the email is taken. `FindUserByEmailQuery(email)` returns `UserView` or `null`. The password arrives in the module already hashed: `auth` hashes and verifies it. Only this module touches the `users` table through `PrismaService`; the others refer to a user by `id` (like `ownerId` of a meeting). `UserView` contains `passwordHash`, which `auth` needs to verify the password, so it must never be returned in controller responses. The `users` module must not import `auth`.
+The `src/users` module stores users and does not import `auth` (the guard and `@CurrentUser()` are file imports). Two messages are for other modules, the third serves its own controller. `CreateUserCommand(email, passwordHash)` creates a user and returns `UserView`, and throws `ConflictException` (409) when the email is taken. `FindUserByEmailQuery(email)` returns `UserView` or `null`. `UserView` is `{ id, email, name, passwordHash }`; `name` is the optional `User.name` column (`null` until the user sets it).
+
+`UsersController` (`users.controller.ts`, under `JwtAuthGuard`) has `GET /users/me` (200): it sends `GetProfileQuery(userId)` with the id from `@CurrentUser()` and returns `ProfileView` `{ id, email, name, createdAt, avatarUpdatedAt }`. The handler builds `ProfileView` field by field, so `passwordHash` cannot leak; `avatarUpdatedAt` is always `null` until the avatar phase. Without a token or with an invalid one the answer is 401. A token of a user that no longer exists gives 404. Tests: `test/profile.e2e-spec.ts`. The password arrives in the module already hashed: `auth` hashes and verifies it. Only this module touches the `users` table through `PrismaService`; the others refer to a user by `id` (like `ownerId` of a meeting). `UserView` contains `passwordHash`, which `auth` needs to verify the password, so it must never be returned in controller responses. The `users` module must not import `auth`.
 
 ## Meetings
 
