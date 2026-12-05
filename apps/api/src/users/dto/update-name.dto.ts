@@ -1,7 +1,7 @@
 import { Transform } from 'class-transformer';
 import { IsString, MaxLength, MinLength, ValidateIf } from 'class-validator';
 
-export const trimName = ({ value }: { value: unknown }) =>
+const trimName = ({ value }: { value: unknown }) =>
   typeof value === 'string' ? value.trim() : value;
 
 export class UpdateNameDto {
