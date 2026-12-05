@@ -2,9 +2,9 @@
   "milestone": "Фаза 1: Профиль и имя в api",
   "branch": "feat/api-profile-name",
   "maxIterations": 1,
-  "maxTurns": 50,
-  "model": "sonnet",
-  "issueReviewModel": "sonnet",
-  "finalReviewModel": "opus",
+  "timeout": "45m",
+  "model": "claude-sonnet-5-5-medium",
+  "issueReviewModel": "claude-sonnet-5-5-medium",
+  "finalReviewModel": "claude-opus-5-5-high",
   "prompt": "Прочитай .claude/ralph.md и следуй правилам оттуда. Возьми следующую открытую Issue из milestone '{milestone}' и реализуй её в '{branch}'."
 }

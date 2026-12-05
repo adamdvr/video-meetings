@@ -60,14 +60,14 @@ function loadConfig() {
       `Укажи в .claude/ralph.config.json рабочую ветку (не ${BASE_BRANCH}).`,
     );
   }
-  for (const key of ['maxIterations', 'maxTurns']) {
+  for (const key of ['maxIterations']) {
     if (!isPositiveInteger(config[key])) {
       throw new Stop(
         `${key} в .claude/ralph.config.json должен быть целым числом больше 0.`,
       );
     }
   }
-  for (const key of ['model', 'issueReviewModel', 'finalReviewModel']) {
+  for (const key of ['model', 'issueReviewModel', 'finalReviewModel', 'timeout']) {
     if (config[key] !== undefined && typeof config[key] !== 'string') {
       throw new Stop(`${key} в .claude/ralph.config.json должен быть строкой.`);
     }
@@ -243,7 +243,7 @@ function reviewIssue(config, issue, base) {
   );
   const ok = runClaude({
     prompt: buildReviewPrompt(config, issue, base),
-    maxTurns: config.maxTurns,
+    timeout: config.timeout,
     model: config.issueReviewModel,
   });
   if (!ok) {
@@ -258,37 +258,35 @@ function reviewIssue(config, issue, base) {
   }
 }
 
-function runClaude({ prompt, maxTurns, model, extraArgs = [] }) {
+function runClaude({ prompt, timeout, model, extraArgs = [] }) {
   const args = [
     '-p',
     prompt,
-    '--max-turns',
-    String(maxTurns),
-    '--permission-mode',
+    '--mode',
     'auto',
+    ...(timeout ? ['--print-timeout', timeout] : []),
     ...(model ? ['--model', model] : []),
     ...extraArgs,
   ];
-  const result = spawnSync('claude', args, { cwd: root, stdio: 'inherit' });
+  const result = spawnSync('agy', args, { cwd: root, stdio: 'inherit' });
   if (result.error)
-    throw new Stop(`Не удалось запустить claude: ${result.error.message}`);
+    throw new Stop(`Не удалось запустить agy: ${result.error.message}`);
   if (result.signal)
     throw new Stop(`Агент остановлен сигналом ${result.signal}.`);
   if (result.status !== 0) {
-    console.log(
-      `⚠️ Агент завершился с кодом ${result.status} (возможно, исчерпан maxTurns).`,
+    throw new Stop(
+      `agy завершился с кодом ${result.status}. Проверь вывод выше (авторизация, квота, модель): итерация не засчитана как попытка.`,
     );
   }
-  return result.status === 0;
+  return true;
 }
 
 function reviewPullRequest(config, url) {
   console.log(`🔍 Финальное ревью PR моделью ${config.finalReviewModel}…`);
   const ok = runClaude({
     prompt: `Прочитай .claude/ralph-review.md и проведи по этим правилам финальное ревью PR ${url} для milestone «${config.milestone}». Базовая ветка — ${BASE_BRANCH}.`,
-    maxTurns: config.maxTurns,
+    timeout: config.timeout,
     model: config.finalReviewModel,
-    extraArgs: ['--disallowedTools', 'Edit', 'Write', 'NotebookEdit'],
   });
   console.log(
     ok
@@ -368,7 +366,7 @@ function loop(config) {
     const base = issueBase(next);
     runClaude({
       prompt: buildPrompt(config, next, base),
-      maxTurns: config.maxTurns,
+      timeout: config.timeout,
       model: config.model,
     });
     if (codeChanges()) continue;
