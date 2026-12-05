@@ -51,4 +51,5 @@ apps/api/storage/
 
 # Счётчик итераций и журнал выводов Ralph loop (scripts/ralph.mjs)
 .claude/ralph.iterations.json
+.claude/ralph.issue.json
 .claude/ralph.progress.md
