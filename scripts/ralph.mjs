@@ -258,17 +258,26 @@ function reviewIssue(config, issue, base) {
   }
 }
 
+let cachedToken;
+function ghToken() {
+  cachedToken ??= run('gh', ['auth', 'token']);
+  return cachedToken;
+}
+
 function runClaude({ prompt, timeout, model, extraArgs = [] }) {
   const args = [
     '-p',
     prompt,
-    '--mode',
-    'auto',
+    '--dangerously-skip-permissions',
     ...(timeout ? ['--print-timeout', timeout] : []),
     ...(model ? ['--model', model] : []),
     ...extraArgs,
   ];
-  const result = spawnSync('agy', args, { cwd: root, stdio: 'inherit' });
+  const result = spawnSync('agy', args, {
+    cwd: root,
+    stdio: 'inherit',
+    env: { ...process.env, GH_TOKEN: process.env.GH_TOKEN || ghToken() },
+  });
   if (result.error)
     throw new Stop(`Не удалось запустить agy: ${result.error.message}`);
   if (result.signal)
