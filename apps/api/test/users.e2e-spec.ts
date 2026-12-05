@@ -44,7 +44,13 @@ describe('Users (e2e)', () => {
       expect(user.id).toEqual(expect.any(String));
       expect(user.email).toBe(email);
       expect(user.passwordHash).toBe(PASSWORD_HASH);
-      expect(Object.keys(user).sort()).toEqual(['email', 'id', 'passwordHash']);
+      expect(user.name).toBeNull();
+      expect(Object.keys(user).sort()).toEqual([
+        'email',
+        'id',
+        'name',
+        'passwordHash',
+      ]);
     });
 
     it('бросает ConflictException при повторном email и не меняет пользователя', async () => {

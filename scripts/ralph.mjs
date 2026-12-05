@@ -11,6 +11,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const configPath = path.join(root, '.claude/ralph.config.json');
 const counterPath = path.join(root, '.claude/ralph.iterations.json');
 const progressPath = path.join(root, '.claude/ralph.progress.md');
+const statePath = path.join(root, '.claude/ralph.issue.json');
 
 class Stop extends Error {
   constructor(message, code = 1) {
@@ -59,14 +60,14 @@ function loadConfig() {
       `Укажи в .claude/ralph.config.json рабочую ветку (не ${BASE_BRANCH}).`,
     );
   }
-  for (const key of ['maxIterations', 'maxTurns']) {
+  for (const key of ['maxIterations']) {
     if (!isPositiveInteger(config[key])) {
       throw new Stop(
         `${key} в .claude/ralph.config.json должен быть целым числом больше 0.`,
       );
     }
   }
-  for (const key of ['model', 'reviewModel']) {
+  for (const key of ['model', 'issueReviewModel', 'finalReviewModel', 'timeout']) {
     if (config[key] !== undefined && typeof config[key] !== 'string') {
       throw new Stop(`${key} в .claude/ralph.config.json должен быть строкой.`);
     }
@@ -188,84 +189,113 @@ function openPullRequest(milestone, branch) {
   return url;
 }
 
+const MAX_INLINE_DIFF = 100_000;
+
+function issueBase(issue) {
+  const state = readJson(statePath, {});
+  if (state.issue === issue.number && state.base) return state.base;
+  const base = run('git', ['rev-parse', 'HEAD']);
+  writeFileSync(
+    statePath,
+    `${JSON.stringify({ issue: issue.number, base })}\n`,
+  );
+  return base;
+}
+
+const clearIssueBase = () => writeFileSync(statePath, '{}\n');
+
 function buildPrompt(config, issue, base) {
   const prompt = config.prompt
     .replaceAll('{milestone}', config.milestone)
     .replaceAll('{issue}', `#${issue.number}`)
     .replaceAll('{branch}', config.branch)
     .replaceAll('{base}', base);
-  return `${prompt}\n\nТекущая Issue #${issue.number}: ${issue.title}\nТочка отсчёта для ревью (HEAD до начала итерации): ${base}`;
+  const commits =
+    run('git', ['log', '--oneline', `${base}..HEAD`]) ||
+    'нет: работа над Issue начинается с нуля';
+  return `${prompt}\n\nТекущая Issue #${issue.number}: ${issue.title}\n\nКоммиты по этой Issue от прошлых попыток (${base.slice(0, 7)}..HEAD):\n${commits}`;
 }
 
-const REVIEW_HEADING = /^##\s+Ревью\s*$/m;
-
-function hasReviewReport(body) {
-  return (
-    REVIEW_HEADING.test(body) &&
-    body.includes('/code-review') &&
-    body.includes('/security-review')
-  );
+function buildReviewPrompt(config, issue, base) {
+  const commits = run('git', ['log', '--oneline', `${base}..HEAD`]);
+  const diff = run('git', ['diff', `${base}..HEAD`]);
+  const diffBlock =
+    diff.length <= MAX_INLINE_DIFF
+      ? `## Diff\n\n\`\`\`diff\n${diff}\n\`\`\``
+      : `## Diff\n\nDiff больше ${MAX_INLINE_DIFF} символов и не вставлен. Сводка:\n\n\`\`\`\n${run('git', ['diff', '--stat', `${base}..HEAD`])}\n\`\`\`\n\nЧитай его по файлам: \`git diff ${base}..HEAD -- <путь>\`.`;
+  return `Прочитай .claude/ralph-issue-review.md и проведи по этим правилам ревью Issue #${issue.number} «${issue.title}» в ветке '${config.branch}'.\n\nТочка отсчёта: ${base}\n\n## Коммиты Issue\n\n${commits}\n\n${diffBlock}`;
 }
 
-function checkReview(issue, startedAt) {
-  const { state, comments } = JSON.parse(
-    run('gh', [
-      'issue',
-      'view',
-      String(issue.number),
-      '--json',
-      'state,comments',
-    ]),
+const issueState = (issue) =>
+  JSON.parse(
+    run('gh', ['issue', 'view', String(issue.number), '--json', 'state']),
+  ).state;
+
+function reviewIssue(config, issue, base) {
+  if (!run('git', ['log', '--oneline', `${base}..HEAD`])) {
+    console.log(
+      `Issue #${issue.number} закрыта без коммитов, ревью нечего смотреть.`,
+    );
+    return;
+  }
+  console.log(
+    `🔍 Ревью Issue #${issue.number} отдельным агентом (${config.issueReviewModel})…`,
   );
-  if (state !== 'CLOSED') return;
-  const reported = comments.some(
-    ({ body, createdAt }) =>
-      Date.parse(createdAt) >= startedAt && hasReviewReport(body),
-  );
-  if (reported) return;
-  run('gh', [
-    'issue',
-    'reopen',
-    String(issue.number),
-    '--comment',
-    'Ralph переоткрыл Issue: в комментариях итерации нет раздела «## Ревью» с итогами /code-review и /security-review (правило в .claude/ralph.md).',
-  ]);
-  throw new Stop(
-    `Issue #${issue.number} закрыта без раздела «## Ревью» с итогами /code-review и /security-review. Ralph переоткрыл её и останавливается.`,
-  );
+  const ok = runClaude({
+    prompt: buildReviewPrompt(config, issue, base),
+    timeout: config.timeout,
+    model: config.issueReviewModel,
+  });
+  if (!ok) {
+    throw new Stop(
+      `Ревью Issue #${issue.number} не завершилось. Код Issue закоммичен, но не отревьюен: разберись вручную.`,
+    );
+  }
+  if (issueState(issue) !== 'CLOSED') {
+    throw new Stop(
+      `Ревьюер переоткрыл Issue #${issue.number}: причина в его комментарии. Ralph останавливается.`,
+    );
+  }
 }
 
-function runClaude({ prompt, maxTurns, model, extraArgs = [] }) {
+let cachedToken;
+function ghToken() {
+  cachedToken ??= run('gh', ['auth', 'token']);
+  return cachedToken;
+}
+
+function runClaude({ prompt, timeout, model, extraArgs = [] }) {
   const args = [
     '-p',
     prompt,
-    '--max-turns',
-    String(maxTurns),
-    '--permission-mode',
-    'auto',
+    '--dangerously-skip-permissions',
+    ...(timeout ? ['--print-timeout', timeout] : []),
     ...(model ? ['--model', model] : []),
     ...extraArgs,
   ];
-  const result = spawnSync('claude', args, { cwd: root, stdio: 'inherit' });
+  const result = spawnSync('agy', args, {
+    cwd: root,
+    stdio: 'inherit',
+    env: { ...process.env, GH_TOKEN: process.env.GH_TOKEN || ghToken() },
+  });
   if (result.error)
-    throw new Stop(`Не удалось запустить claude: ${result.error.message}`);
+    throw new Stop(`Не удалось запустить agy: ${result.error.message}`);
   if (result.signal)
     throw new Stop(`Агент остановлен сигналом ${result.signal}.`);
   if (result.status !== 0) {
-    console.log(
-      `⚠️ Агент завершился с кодом ${result.status} (возможно, исчерпан maxTurns).`,
+    throw new Stop(
+      `agy завершился с кодом ${result.status}. Проверь вывод выше (авторизация, квота, модель): итерация не засчитана как попытка.`,
     );
   }
-  return result.status === 0;
+  return true;
 }
 
 function reviewPullRequest(config, url) {
-  console.log(`🔍 Финальное ревью PR моделью ${config.reviewModel}…`);
+  console.log(`🔍 Финальное ревью PR моделью ${config.finalReviewModel}…`);
   const ok = runClaude({
     prompt: `Прочитай .claude/ralph-review.md и проведи по этим правилам финальное ревью PR ${url} для milestone «${config.milestone}». Базовая ветка — ${BASE_BRANCH}.`,
-    maxTurns: config.maxTurns,
-    model: config.reviewModel,
-    extraArgs: ['--disallowedTools', 'Edit', 'Write', 'NotebookEdit'],
+    timeout: config.timeout,
+    model: config.finalReviewModel,
   });
   console.log(
     ok
@@ -279,17 +309,32 @@ function loop(config) {
   let attempts = 0;
 
   for (;;) {
+    if (codeChanges()) {
+      throw new Stop(
+        'В apps/ или packages/ остались незакоммиченные изменения: прошлая итерация не довела работу до коммита. Разберись вручную.',
+      );
+    }
+
+    const pending = readJson(statePath, {});
+    if (pending.issue && issueState({ number: pending.issue }) === 'CLOSED') {
+      const issue = JSON.parse(
+        run('gh', [
+          'issue',
+          'view',
+          String(pending.issue),
+          '--json',
+          'number,title',
+        ]),
+      );
+      if (config.issueReviewModel) reviewIssue(config, issue, pending.base);
+      clearIssueBase();
+    }
+
     const { count } = readJson(counterPath, { count: 0 });
     if (count >= config.maxIterations) {
       throw new Stop(
         `⛔ Достигнут лимит итераций (${config.maxIterations}). Ralph останавливается.`,
         0,
-      );
-    }
-
-    if (codeChanges()) {
-      throw new Stop(
-        'В apps/ или packages/ остались незакоммиченные изменения: прошлая итерация не довела работу до коммита. Разберись вручную.',
       );
     }
 
@@ -305,7 +350,7 @@ function loop(config) {
       }
       console.log(`✅ Milestone «${config.milestone}» завершён. Создаём PR.`);
       const url = openPullRequest(config.milestone, config.branch);
-      if (url && config.reviewModel) reviewPullRequest(config, url);
+      if (url && config.finalReviewModel) reviewPullRequest(config, url);
       if (existsSync(progressPath)) {
         console.log(
           '📝 Выводы агента — в .claude/ralph.progress.md: перенеси ценное в CLAUDE.md и удали файл перед следующим milestone.',
@@ -327,14 +372,17 @@ function loop(config) {
     console.log(
       `🔄 Итерация ${count + 1}/${config.maxIterations} — Issue #${next.number}: ${next.title} (попытка ${attempts} из ${MAX_ATTEMPTS})`,
     );
-    const base = run('git', ['rev-parse', 'HEAD']);
-    const startedAt = Date.now() - 60_000;
+    const base = issueBase(next);
     runClaude({
       prompt: buildPrompt(config, next, base),
-      maxTurns: config.maxTurns,
+      timeout: config.timeout,
       model: config.model,
     });
-    checkReview(next, startedAt);
+    if (codeChanges()) continue;
+    if (issueState(next) === 'CLOSED') {
+      if (config.issueReviewModel) reviewIssue(config, next, base);
+      clearIssueBase();
+    }
   }
 }
 
